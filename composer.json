@@ -130,7 +130,7 @@
         "drupal/file_delete": "^3.0",
         "drupal/focal_point": "^2.0.1",
         "drupal/geocoder": "^4.30",
-        "drupal/geofield": "^1.65",
+        "drupal/geofield": "^10.3",
         "drupal/geolocation": "^3.2",
         "drupal/google_tag": "^2.0",
         "drupal/google_translator": "^2.1",
