@@ -40,7 +40,7 @@
             "drupal/gtranslate": {
                 "3375925 - TypeError: array_values(): Argument #1 ($array) must be of type array": "https://gist.githubusercontent.com/pfrilling/46564b443070ee4285cebbcbd5eeeb55/raw/6b04f8cb0823f70ea36abf3e1248f0fb7f405d0e/gistfile1.txt",
                 "3555400: Add schema for gtranslate.settings ": "https://www.drupal.org/files/issues/2025-10-31/3555400-add-schema-gtranslate-6.patch",
-                "RIGA-826: Portuguese Langugage": "https://gist.githubusercontent.com/pfrilling/5b43049ad0f6b78ac882abb27148ff5d/raw/43a8807906addaed7e9a31e22825ec9db784ff43/gtranslate-allow-portuguese.patch"
+                "RIGA-826: Portuguese Langugage": "https://gist.githubusercontent.com/juniabiswas/503bb3fee1e0c67431c9248907d3f7d8/raw/156c0c4efc857faef3163f225644d08afa9923f6/gtranslate-3.0.6-allow-portuguese-riga-826.diff"
             },
             "drupal/iek": {
                 "3430975 - #7 Drupal 11 upgrade": "https://www.drupal.org/files/issues/2025-04-10/iek.1.x-dev.rector.patch",
