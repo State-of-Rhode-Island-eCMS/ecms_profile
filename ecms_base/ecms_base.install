@@ -1012,8 +1012,8 @@ function ecms_base_update_11229(): string {
  * The module's install hook gives "view editoria11y checker" and "mark as
  * hidden in editoria11y" to every role that can edit content, which turns the
  * checker on for editors. eCMS ships it turned off: a site turns it on by
- * granting "Run Editoria11y checker" to a role. Roles with is_admin
- * (drupal_admin) still see it, because they have every permission.
+ * granting "Run Editoria11y checker and report results" to a role. Roles with
+ * is_admin (drupal_admin) still see it, because they have every permission.
  *
  * @see editoria11y_install()
  *
