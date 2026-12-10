@@ -18,28 +18,12 @@ use Symfony\Component\HttpKernel\Event\ResponseEvent;
 use Symfony\Component\HttpKernel\KernelEvents;
 
 /**
- * Makes a failed search cacheable for a short time.
+ * Makes a failed search cacheable for a short time on anonymous pages.
  *
- * When Solr (SearchStax) errors or times out, search_api_solr sets max-age 0
- * on the query. That bubbles up to the page, so the response is sent as
- * "no-cache, private". Drupal, Varnish and Cloudflare then skip caching it,
- * and every request runs PHP and waits for the Solr timeout again. Bot traffic
- * on faceted search pages makes a short SearchStax problem much worse.
+ * Without this, a Solr failure makes the page uncacheable, so every request
+ * waits for the Solr timeout again.
  *
- * This subscriber notes every Search API query in the request. After a view
- * has executed (see ecms_search_settings_views_post_execute()), each aborted
- * query whose max-age is 0 gets the short failure TTL instead. That happens
- * before the view's cacheability bubbles into the render array, so only the
- * failed search is affected: anything else on the page with max-age 0 still
- * makes the page uncacheable. This is only done for requests the page cache
- * may serve (anonymous GET/HEAD); logged-in requests are left unchanged.
- *
- * On the response, if the page ended up with a positive max-age, an Expires
- * header is added. The internal page cache uses it, so the error page expires
- * on its own instead of being kept until a cache tag is invalidated.
- *
- * TTL: $settings['ecms_search_failure_max_age'] (seconds, default 60).
- * Set it to 0 to turn this off.
+ * TTL: $settings['ecms_search_failure_max_age'] (seconds, default 60, 0 = off).
  */
 class SearchFailureCacheSubscriber implements EventSubscriberInterface {
 
@@ -49,6 +33,14 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
   const DEFAULT_MAX_AGE = 60;
 
   /**
+   * Cache tag that marks content built from a failed search.
+   *
+   * The tag survives render caching and placeholders, so the response can be
+   * recognized even when the search did not run in this request.
+   */
+  const FAILURE_TAG = 'ecms_search_settings:search_failed';
+
+  /**
    * Search API queries executed during this request.
    *
    * @var \Drupal\search_api\Query\QueryInterface[]
@@ -56,29 +48,13 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
   protected array $queries = [];
 
   /**
-   * Whether a failed query was given the failure TTL in this request.
-   */
-  protected bool $searchFailed = FALSE;
-
-  /**
    * The main request being handled.
    *
-   * The request stack's main request is not always this one: when a container
-   * handles several requests (e.g. kernel tests), the first request pushed
-   * stays at the bottom of the stack.
+   * With several requests per container (kernel tests), the request stack's
+   * main request is the first one, not this one.
    */
   protected ?Request $request = NULL;
 
-  /**
-   * Constructs a SearchFailureCacheSubscriber.
-   *
-   * @param \Drupal\Component\Datetime\TimeInterface $time
-   *   The time service.
-   * @param \Symfony\Component\HttpFoundation\RequestStack $requestStack
-   *   The request stack.
-   * @param \Drupal\Core\PageCache\RequestPolicyInterface $pageCacheRequestPolicy
-   *   The page cache request policy.
-   */
   public function __construct(
     protected TimeInterface $time,
     protected RequestStack $requestStack,
@@ -90,16 +66,10 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
    */
   public static function getSubscribedEvents(): array {
     return [
-      // Same value as SearchApiEvents::QUERY_PRE_EXECUTE. Reading that
-      // constant autoloads the class, which fails when the container is built
-      // before search_api is enabled (e.g. during the profile install).
       'search_api.query_pre_execute' => 'onQueryPreExecute',
-      // Start each main request with a clean state, in case the container
-      // (and so this service) is reused across requests.
       KernelEvents::REQUEST => ['onRequest', 1000],
-      // Run before FinishResponseSubscriber (priority 0), which replaces the
-      // Expires header of responses that are not cacheable.
-      KernelEvents::RESPONSE => ['onResponse', 10],
+      // After placeholders are rendered and the final Cache-Control is set.
+      KernelEvents::RESPONSE => ['onResponse', -10],
     ];
   }
 
@@ -113,7 +83,6 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
     if ($event->isMainRequest()) {
       $this->request = $event->getRequest();
       $this->queries = [];
-      $this->searchFailed = FALSE;
     }
   }
 
@@ -140,42 +109,38 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
     }
 
     foreach ($this->queries as $query) {
-      // Only the core Query class is cacheable; other implementations are
-      // left alone.
       if ($query instanceof Query
         && $query->wasAborted()
-        && $query->getCacheMaxAge() === 0) {
-        $this->setQueryMaxAge($query, $max_age);
-        $this->searchFailed = TRUE;
+        && $query->getCacheMaxAge() === 0
+        && $this->setQueryMaxAge($query, $max_age)) {
+        $query->addCacheTags([self::FAILURE_TAG]);
       }
     }
   }
 
   /**
-   * Adds an Expires header to a cacheable page whose search failed.
+   * Adds an Expires header to a public page built from a failed search.
    *
    * @param \Symfony\Component\HttpKernel\Event\ResponseEvent $event
    *   The response event.
    */
   public function onResponse(ResponseEvent $event): void {
-    if (!$event->isMainRequest() || !$this->searchFailed) {
-      return;
-    }
-
     $response = $event->getResponse();
-    if (!$response instanceof CacheableResponseInterface || !$response->isSuccessful()) {
+    if (!$event->isMainRequest()
+      || !$response instanceof CacheableResponseInterface
+      || !$response->isSuccessful()
+      || !$response->headers->hasCacheControlDirective('public')) {
       return;
     }
 
-    // Something else on the page may still be uncacheable (max-age 0); then
-    // the page stays uncacheable. A permanent max-age cannot happen here,
-    // since the failed query limits it to the TTL.
-    $page_max_age = $response->getCacheableMetadata()->getCacheMaxAge();
-    if ($page_max_age <= 0) {
+    $metadata = $response->getCacheableMetadata();
+    $max_age = $metadata->getCacheMaxAge();
+    if ($max_age <= 0 || !in_array(self::FAILURE_TAG, $metadata->getCacheTags(), TRUE)) {
       return;
     }
 
-    $response->setExpires(new \DateTime('@' . ($this->time->getRequestTime() + $page_max_age)));
+    // The internal page cache ignores max-age and reads Expires instead.
+    $response->setExpires(new \DateTime('@' . ($this->time->getRequestTime() + $max_age)));
     $response->headers->set('X-Ecms-Search-Failed', '1');
   }
 
@@ -193,8 +158,7 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
    * Checks whether the current request may be served from the page cache.
    *
    * @return bool
-   *   TRUE for GET/HEAD requests allowed by the page cache request policy
-   *   (anonymous, no session).
+   *   TRUE for anonymous GET/HEAD requests without a session.
    */
   protected function isRequestCacheable(): bool {
     $request = $this->request ?? $this->requestStack->getMainRequest();
@@ -206,18 +170,25 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
   /**
    * Replaces the max-age of a Search API query.
    *
-   * Query only allows lowering its max-age (mergeCacheMaxAge()), so the
-   * property is set directly.
+   * Query::mergeCacheMaxAge() can only lower the max-age.
    *
    * @param \Drupal\search_api\Query\Query $query
    *   The query.
    * @param int $max_age
    *   The new max-age.
+   *
+   * @return bool
+   *   FALSE if search_api no longer has the property; the page then stays
+   *   uncacheable. SearchFailureCacheSubscriberTest fails in that case.
    */
-  protected function setQueryMaxAge(Query $query, int $max_age): void {
-    \Closure::bind(function () use ($max_age): void {
-      $this->cacheMaxAge = $max_age;
-    }, $query, Query::class)();
+  protected function setQueryMaxAge(Query $query, int $max_age): bool {
+    try {
+      (new \ReflectionProperty(Query::class, 'cacheMaxAge'))->setValue($query, $max_age);
+    }
+    catch (\ReflectionException) {
+      return FALSE;
+    }
+    return $query->getCacheMaxAge() === $max_age;
   }
 
 }
