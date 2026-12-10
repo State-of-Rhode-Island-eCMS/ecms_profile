@@ -5,13 +5,14 @@ declare(strict_types=1);
 namespace Drupal\Tests\ecms_search_settings\Unit\EventSubscriber;
 
 use Drupal\Component\Datetime\TimeInterface;
-use Drupal\Core\Cache\Cache;
+use Drupal\Core\Cache\CacheableMetadata;
 use Drupal\Core\Cache\CacheableResponse;
 use Drupal\Core\PageCache\RequestPolicyInterface;
 use Drupal\Core\Site\Settings;
 use Drupal\ecms_search_settings\EventSubscriber\SearchFailureCacheSubscriber;
 use Drupal\search_api\Event\QueryPreExecuteEvent;
 use Drupal\search_api\Event\SearchApiEvents;
+use Drupal\search_api\IndexInterface;
 use Drupal\search_api\Query\Query;
 use Drupal\search_api\Query\QueryInterface;
 use Drupal\Tests\UnitTestCase;
@@ -118,9 +119,12 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
   private function addQuery(bool $aborted, int $maxAge = 0): Query {
     $query = $this->getMockBuilder(Query::class)
       ->disableOriginalConstructor()
-      ->onlyMethods(['wasAborted'])
+      ->onlyMethods(['wasAborted', 'getIndex'])
       ->getMock();
     $query->method('wasAborted')->willReturn($aborted);
+    $index = $this->createMock(IndexInterface::class);
+    $index->method('getCacheTagsToInvalidate')->willReturn([]);
+    $query->method('getIndex')->willReturn($index);
     $query->mergeCacheMaxAge($maxAge);
     $this->subscriber->onQueryPreExecute(new QueryPreExecuteEvent($query));
     return $query;
@@ -145,19 +149,29 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
   }
 
   /**
-   * Build a cacheable response with the given status and max-age.
+   * Build a public response as FinishResponseSubscriber leaves it.
    *
    * @param int $status
    *   The HTTP status code.
    * @param int $maxAge
    *   The max-age of the response's cacheability metadata.
+   * @param bool $failed
+   *   Whether the response was built from a failed search.
+   * @param bool $public
+   *   Whether Cache-Control is public.
    *
    * @return \Drupal\Core\Cache\CacheableResponse
    *   The response.
    */
-  private function buildResponse(int $status = 200, int $maxAge = 0): CacheableResponse {
+  private function buildResponse(int $status = 200, int $maxAge = 60, bool $failed = TRUE, bool $public = TRUE): CacheableResponse {
     $response = new CacheableResponse('', $status);
     $response->getCacheableMetadata()->setCacheMaxAge($maxAge);
+    if ($failed) {
+      $response->addCacheableDependency((new CacheableMetadata())
+        ->setCacheTags([SearchFailureCacheSubscriber::FAILURE_TAG])
+        ->setCacheMaxAge($maxAge));
+    }
+    $response->headers->set('Cache-Control', $public ? "max-age=$maxAge, public" : 'no-cache, private');
     return $response;
   }
 
@@ -168,7 +182,7 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
    *   The response.
    */
   private function assertHeadersUnchanged(Response $response): void {
-    $this->assertNull($response->getExpires());
+    $this->assertFalse($response->headers->has('Expires'));
     $this->assertFalse($response->headers->has('X-Ecms-Search-Failed'));
   }
 
@@ -179,8 +193,8 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
     $events = SearchFailureCacheSubscriber::getSubscribedEvents();
     $this->assertEquals('onQueryPreExecute', $events[SearchApiEvents::QUERY_PRE_EXECUTE]);
     $this->assertEquals(['onRequest', 1000], $events[KernelEvents::REQUEST]);
-    // Must run before FinishResponseSubscriber (priority 0).
-    $this->assertEquals(['onResponse', 10], $events[KernelEvents::RESPONSE]);
+    // Must run after placeholder rendering and FinishResponseSubscriber (0).
+    $this->assertEquals(['onResponse', -10], $events[KernelEvents::RESPONSE]);
   }
 
   /**
@@ -200,8 +214,10 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
     $this->subscriber->applyFailureMaxAge();
 
     $this->assertSame($expectedMaxAge, $failed->getCacheMaxAge());
-    // A query that did not fail keeps its own max-age.
+    $this->assertSame([SearchFailureCacheSubscriber::FAILURE_TAG], $failed->getCacheTags());
+    // A query that did not fail is left alone.
     $this->assertSame(0, $succeeded->getCacheMaxAge());
+    $this->assertSame([], $succeeded->getCacheTags());
   }
 
   /**
@@ -235,13 +251,9 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
    */
   public function testOtherQueryImplementationIsIgnored(): void {
     $query = $this->createMock(QueryInterface::class);
-    $query->method('wasAborted')->willReturn(TRUE);
+    $query->expects($this->never())->method('wasAborted');
     $this->subscriber->onQueryPreExecute(new QueryPreExecuteEvent($query));
     $this->subscriber->applyFailureMaxAge();
-
-    $response = $this->buildResponse(200, 60);
-    $this->subscriber->onResponse($this->buildEvent($response));
-    $this->assertHeadersUnchanged($response);
   }
 
   /**
@@ -263,11 +275,7 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
 
     $this->subscriber->applyFailureMaxAge();
     $this->assertSame(0, $query->getCacheMaxAge());
-
-    // Nothing was changed, so the response is not touched either.
-    $response = $this->buildResponse(200, 60);
-    $this->subscriber->onResponse($this->buildEvent($response));
-    $this->assertHeadersUnchanged($response);
+    $this->assertSame([], $query->getCacheTags());
   }
 
   /**
@@ -297,11 +305,10 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
    * Test that a page whose search failed gets a matching Expires header.
    */
   public function testFailedSearchResponseGetsExpires(): void {
-    $this->addQuery(TRUE);
-    $this->subscriber->applyFailureMaxAge();
-
     // Something else on the page lowered the max-age below the TTL.
     $response = $this->buildResponse(200, 45);
+    // FinishResponseSubscriber's "already expired" date must be replaced.
+    $response->setExpires(new \DateTime('1978-11-19 05:00:00 UTC'));
     $this->subscriber->onResponse($this->buildEvent($response));
 
     $this->assertSame(45, $response->getCacheableMetadata()->getCacheMaxAge());
@@ -323,26 +330,21 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
   /**
    * Test the cases where the response must not be changed.
    *
-   * @param bool[] $queries
-   *   The aborted state of each query run in the request.
+   * @param bool $failed
+   *   Whether the response was built from a failed search.
    * @param bool $mainRequest
    *   Whether this is a main request.
    * @param int $status
    *   The response status code.
    * @param int $maxAge
    *   The page max-age.
+   * @param bool $public
+   *   Whether Cache-Control is public.
    */
   #[DataProvider('dataProviderForResponseUnchanged')]
-  public function testResponseUnchanged(array $queries, bool $mainRequest, int $status, int $maxAge): void {
-    foreach ($queries as $aborted) {
-      $this->addQuery($aborted);
-    }
-    $this->subscriber->applyFailureMaxAge();
-
-    $response = $this->buildResponse($status, $maxAge);
+  public function testResponseUnchanged(bool $failed, bool $mainRequest, int $status, int $maxAge, bool $public): void {
+    $response = $this->buildResponse($status, $maxAge, $failed, $public);
     $this->subscriber->onResponse($this->buildEvent($response, $mainRequest));
-
-    $this->assertSame($maxAge, $response->getCacheableMetadata()->getCacheMaxAge());
     $this->assertHeadersUnchanged($response);
   }
 
@@ -354,27 +356,12 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
    */
   public static function dataProviderForResponseUnchanged(): array {
     return [
-      'no search on the page' => [
-        [], TRUE, 200, 0,
-      ],
-      'search succeeded' => [
-        [FALSE, FALSE], TRUE, 200, 0,
-      ],
-      'sub-request is ignored' => [
-        [TRUE], FALSE, 200, 60,
-      ],
-      'server error is not made cacheable' => [
-        [TRUE], TRUE, 500, 60,
-      ],
-      'redirect is not made cacheable' => [
-        [TRUE], TRUE, 302, 60,
-      ],
-      'other content keeps the page uncacheable' => [
-        [TRUE], TRUE, 200, 0,
-      ],
-      'permanent max-age is left alone' => [
-        [TRUE], TRUE, 200, Cache::PERMANENT,
-      ],
+      'search did not fail' => [FALSE, TRUE, 200, 60, TRUE],
+      'sub-request is ignored' => [TRUE, FALSE, 200, 60, TRUE],
+      'server error' => [TRUE, TRUE, 500, 60, TRUE],
+      'redirect' => [TRUE, TRUE, 302, 60, TRUE],
+      'private response' => [TRUE, TRUE, 200, 60, FALSE],
+      'other content keeps the page uncacheable' => [TRUE, TRUE, 200, 0, TRUE],
     ];
   }
 
@@ -382,21 +369,19 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
    * Test that a new main request forgets the queries of the previous one.
    */
   public function testStateIsResetPerRequest(): void {
-    $this->addQuery(TRUE);
-    $this->subscriber->applyFailureMaxAge();
-
     $kernel = $this->createMock(HttpKernelInterface::class);
     $request = $this->requestStack->getMainRequest();
-    // A sub-request keeps the state of its main request.
-    $this->subscriber->onRequest(new RequestEvent($kernel, $request, HttpKernelInterface::SUB_REQUEST));
-    $response = $this->buildResponse(200, 60);
-    $this->subscriber->onResponse($this->buildEvent($response));
-    $this->assertSame('1', $response->headers->get('X-Ecms-Search-Failed'));
 
+    // A sub-request keeps the queries of its main request.
+    $query = $this->addQuery(TRUE);
+    $this->subscriber->onRequest(new RequestEvent($kernel, $request, HttpKernelInterface::SUB_REQUEST));
+    $this->subscriber->applyFailureMaxAge();
+    $this->assertSame(SearchFailureCacheSubscriber::DEFAULT_MAX_AGE, $query->getCacheMaxAge());
+
+    $query = $this->addQuery(TRUE);
     $this->subscriber->onRequest(new RequestEvent($kernel, $request, HttpKernelInterface::MAIN_REQUEST));
-    $response = $this->buildResponse(200, 60);
-    $this->subscriber->onResponse($this->buildEvent($response));
-    $this->assertHeadersUnchanged($response);
+    $this->subscriber->applyFailureMaxAge();
+    $this->assertSame(0, $query->getCacheMaxAge());
   }
 
   /**
@@ -420,10 +405,8 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
    * Test that a response without cacheability metadata is ignored.
    */
   public function testNonCacheableResponse(): void {
-    $this->addQuery(TRUE);
-    $this->subscriber->applyFailureMaxAge();
-
     $response = new Response();
+    $response->headers->set('Cache-Control', 'max-age=60, public');
     $this->subscriber->onResponse($this->buildEvent($response));
 
     $this->assertHeadersUnchanged($response);

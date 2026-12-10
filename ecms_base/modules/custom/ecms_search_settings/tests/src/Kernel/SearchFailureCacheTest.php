@@ -6,6 +6,7 @@ namespace Drupal\Tests\ecms_search_settings\Kernel;
 
 use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\ecms_search_settings\EventSubscriber\SearchFailureCacheSubscriber;
+use Drupal\ecms_search_settings_test\Plugin\search_api\backend\FailingBackend;
 use Drupal\ecms_search_settings_test\TestTime;
 use Drupal\KernelTests\KernelTestBase;
 use Drupal\Tests\user\Traits\UserCreationTrait;
@@ -111,6 +112,7 @@ class SearchFailureCacheTest extends KernelTestBase {
    */
   protected function tearDown(): void {
     TestTime::$requestTime = NULL;
+    FailingBackend::$searches = 0;
     parent::tearDown();
   }
 
@@ -175,6 +177,17 @@ class SearchFailureCacheTest extends KernelTestBase {
     $this->assertHeader('Cache-Control', "max-age=$ttl, public");
     $this->assertHeader('Expires', gmdate('D, d M Y H:i:s', $this->now + $ttl) . ' GMT');
     $this->assertHeader('X-Ecms-Search-Failed', '1');
+    $expires = $this->response->headers->get('Expires');
+
+    // The page cache entry is evicted but the view's render cache entry is
+    // not. The search does not run again, and the page still expires.
+    $this->container->get('cache.page')->deleteAll();
+    $this->container->get('cache.dynamic_page_cache')->deleteAll();
+    $searches = FailingBackend::$searches;
+    $this->get(self::PATH);
+    $this->assertSame($searches, FailingBackend::$searches);
+    $this->assertHeader('X-Drupal-Cache', 'MISS');
+    $this->assertHeader('Expires', $expires);
 
     // A repeated request within the TTL is served from the page cache.
     $this->setTime($this->now + $ttl - 1);
@@ -190,6 +203,17 @@ class SearchFailureCacheTest extends KernelTestBase {
     $this->assertHeader('X-Drupal-Cache', 'MISS');
     $this->assertHeader('X-Ecms-Search-Failed', NULL);
     $this->assertHeader('Cache-Control', 'max-age=2764800, public');
+  }
+
+  /**
+   * Tests a failed search that is rendered in a placeholder.
+   */
+  public function testPlaceholderedFailedSearch(): void {
+    $content = $this->get(self::PATH . '-placeholder');
+    $this->assertStringContainsString('No search results', $content);
+    $this->assertHeader('Cache-Control', 'max-age=60, public');
+    $this->assertHeader('Expires', gmdate('D, d M Y H:i:s', $this->now + 60) . ' GMT');
+    $this->assertHeader('X-Ecms-Search-Failed', '1');
   }
 
   /**
@@ -235,6 +259,13 @@ class SearchFailureCacheTest extends KernelTestBase {
     $this->assertHeader('X-Drupal-Dynamic-Cache', 'UNCACHEABLE (poor cacheability)');
     $this->assertHeader('Cache-Control', 'must-revalidate, no-cache, private');
     $this->assertHeader('X-Ecms-Search-Failed', NULL);
+
+    // Solr is back. The logged-in user gets a new search, not the anonymous
+    // failure from the render cache.
+    $this->container->get('state')->set('ecms_search_settings_test.fail', FALSE);
+    $searches = FailingBackend::$searches;
+    $this->get(self::PATH);
+    $this->assertSame($searches + 1, FailingBackend::$searches);
   }
 
   /**

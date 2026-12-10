@@ -25,6 +25,11 @@ use Drupal\search_api\SearchApiException;
 class FailingBackend extends BackendPluginBase {
 
   /**
+   * The number of searches run, to detect render cache hits.
+   */
+  public static int $searches = 0;
+
+  /**
    * {@inheritdoc}
    */
   public function indexItems(IndexInterface $index, array $items): array {
@@ -45,6 +50,7 @@ class FailingBackend extends BackendPluginBase {
    * {@inheritdoc}
    */
   public function search(QueryInterface $query): void {
+    static::$searches++;
     if (\Drupal::state()->get('ecms_search_settings_test.fail', FALSE)) {
       // Same as SearchApiSolrBackend::search() on a Solr exception.
       if ($query instanceof RefinableCacheableDependencyInterface) {
