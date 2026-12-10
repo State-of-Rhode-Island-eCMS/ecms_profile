@@ -1,0 +1,6 @@
+ecms_search_settings_test.placeholder:
+  path: '/ecms-search-failure-test-placeholder'
+  defaults:
+    _controller: '\Drupal\ecms_search_settings_test\Controller\PlaceholderController::page'
+  requirements:
+    _access: 'TRUE'

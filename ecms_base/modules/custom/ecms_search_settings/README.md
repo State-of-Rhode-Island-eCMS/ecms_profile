@@ -29,3 +29,37 @@ SearchStax schema stores offsets only for `text_en` and `text_und`, so without
 this the highlighter returns a 500 on Spanish and other non-English fields and
 the whole search fails. Offsets are computed from the stored text instead, so
 no schema change or reindex is needed.
+
+## Failed searches stay cacheable
+
+When Solr errors or times out, search_api_solr sets max-age 0 on the query.
+That makes the whole page `no-cache, private`, so Drupal, Varnish and
+Cloudflare all miss and every request waits for the Solr timeout again.
+
+`SearchFailureCacheSubscriber` notes each Search API query in a request. After
+a view executes (`hook_views_post_execute()`), each aborted query with max-age
+0 gets a short max-age and the `ecms_search_settings:search_failed` cache tag.
+This happens before the view's cacheability bubbles into the page, so only the
+failed search is affected: if anything else on the page has max-age 0, the page
+stays uncacheable. `cache_control_override` then sends the bubbled max-age as
+`Cache-Control`. This only applies to requests the page cache may serve
+(anonymous `GET`/`HEAD`). The view also varies by `user.roles:anonymous`, so
+logged-in users never get the cached failure.
+
+After placeholders are rendered and `Cache-Control` is final, a public response
+that carries the tag gets a matching `Expires` header and
+`X-Ecms-Search-Failed: 1`. The internal page cache uses `Expires`, so the error
+page expires on its own and isn't kept until the next cache tag invalidation.
+The tag also comes back from the render cache, so this works when the search
+did not run in that request.
+
+The lifetime defaults to 60 seconds. Override it in `settings.php`
+(`0` turns this off):
+
+```php
+$settings['ecms_search_failure_max_age'] = 60;
+```
+
+The page shows no messages only when `system.logging:error_level` is `hide`,
+as it is in production. With visible errors (local DDEV), the error message
+switches off the page cache for that request.
