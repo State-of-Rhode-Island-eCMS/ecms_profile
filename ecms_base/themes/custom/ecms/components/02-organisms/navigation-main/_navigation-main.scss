@@ -472,9 +472,11 @@ body {
       color: var(--fc__nav-main__link--active);
     }
 
-    // Treat a current link as disabled. It should not have a visual state change
+    // Current link: marked by weight and the notch border, not a dimmed color.
+    // It keeps the link color because --fc__nav-main__fg is not contrast-safe
+    // on the nav bg in every theme (Federal Hill: 2.89:1) (RIGA-932).
     &#{&}--current {
-      color: var(--fc__nav-main__fg);
+      color: var(--fc__nav-main__link);
       // cursor: default;
       font-weight: 550;
       padding-block-start: ($nav-a-v-spacing * 0.75);
