@@ -1,0 +1,16 @@
+services:
+  _defaults:
+    autowire: true
+  datetime.time:
+    class: Drupal\ecms_search_settings_test\TestTime
+  # Kernel tests run on the command line, which the default policy never
+  # caches.
+  page_cache_request_policy:
+    class: Drupal\ecms_search_settings_test\PageCache\TestRequestPolicy
+    tags:
+      - { name: service_collector, tag: page_cache_request_policy, call: addPolicy }
+  # Kernel tests have no real sessions: the session cookie value is a user ID.
+  ecms_search_settings_test.authentication:
+    class: Drupal\ecms_search_settings_test\Authentication\SessionCookieProvider
+    tags:
+      - { name: authentication_provider, provider_id: ecms_search_settings_test, priority: 100, global: TRUE }

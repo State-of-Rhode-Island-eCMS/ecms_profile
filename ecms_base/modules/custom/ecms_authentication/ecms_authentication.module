@@ -7,6 +7,8 @@
 
 declare(strict_types=1);
 
+use Drupal\datetime\Plugin\Field\FieldType\DateTimeItemInterface;
+use Drupal\ecms_authentication\ApiAccounts;
 use Drupal\user\UserInterface;
 
 /**
@@ -37,4 +39,34 @@ function ecms_authentication_openid_connect_userinfo_save(UserInterface $account
   // Remove the drupal_admin group if the user doesn't belong to that group
   // in active directory.
   \Drupal::service('ecms_user_authentication')->removeAdminGroup($userAadGroups, $account);
+}
+
+/**
+ * Implements hook_ENTITY_TYPE_presave() for user entities.
+ */
+function ecms_authentication_user_presave(UserInterface $account): void {
+  // API consumers authenticate with OAuth client credentials, not a password,
+  // so their passwords never expire. password_policy has no hook to exclude
+  // accounts, so undo the flag when its cron sets it.
+  // @see password_policy_cron()
+  if (
+    $account->isNew()
+    || !$account->hasField('field_password_expiration')
+    || !$account->get('field_password_expiration')->value
+    || !ApiAccounts::isApiAccount($account)
+  ) {
+    return;
+  }
+
+  $account->set('field_password_expiration', 0);
+
+  // Restart the 90-day clock, otherwise every cron run would select and save
+  // the account again.
+  $now = \Drupal::service('date.formatter')->format(
+    \Drupal::time()->getRequestTime(),
+    'custom',
+    DateTimeItemInterface::DATETIME_STORAGE_FORMAT,
+    DateTimeItemInterface::STORAGE_TIMEZONE,
+  );
+  $account->set('field_last_password_reset', $now);
 }

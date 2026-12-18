@@ -983,3 +983,28 @@ function ecms_base_update_11228(): string {
 
   return (string) t('Re-imported the ecms_multisite_search view from its install config.');
 }
+
+/**
+ * Expire passwords on non-SSO accounts after 90 days.
+ */
+function ecms_base_update_11229(): string {
+  // Accounts that sign in through Azure AD SSO are exempt: password_policy's
+  // cron skips any user with an externalauth authmap entry. Local accounts are
+  // flagged as expired, and on their next login they are redirected to their
+  // edit form until they choose a new password. No reminder or expiration
+  // emails are sent.
+  // @see password_policy_cron()
+  // @see ecms_authentication_post_update_expire_local_passwords()
+  $policy = \Drupal::configFactory()->getEditable('password_policy.password_policy.password_rules');
+  if ($policy->isNew()) {
+    return (string) t('Skipped: the password_rules password policy does not exist on this site.');
+  }
+
+  $policy
+    ->set('password_reset', 90)
+    ->set('send_reset_email', FALSE)
+    ->set('send_pending_email', [0])
+    ->save();
+
+  return (string) t('Passwords on non-SSO accounts now expire after 90 days, without email notifications.');
+}
