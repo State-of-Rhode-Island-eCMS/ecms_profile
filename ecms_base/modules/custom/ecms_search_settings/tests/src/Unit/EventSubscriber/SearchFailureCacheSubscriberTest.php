@@ -8,6 +8,8 @@ use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Cache\CacheableMetadata;
 use Drupal\Core\Cache\CacheableResponse;
 use Drupal\Core\PageCache\RequestPolicyInterface;
+use Drupal\Core\PageCache\ResponsePolicy\KillSwitch;
+use Drupal\Core\PageCache\ResponsePolicyInterface;
 use Drupal\Core\Site\Settings;
 use Drupal\ecms_search_settings\EventSubscriber\SearchFailureCacheSubscriber;
 use Drupal\search_api\Event\QueryPreExecuteEvent;
@@ -64,6 +66,13 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
   protected SearchFailureCacheSubscriber $subscriber;
 
   /**
+   * The page cache kill switch.
+   *
+   * @var \Drupal\Core\PageCache\ResponsePolicy\KillSwitch
+   */
+  protected KillSwitch $killSwitch;
+
+  /**
    * {@inheritDoc}
    */
   protected function setUp(): void {
@@ -78,7 +87,8 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
     $this->requestStack = new RequestStack();
     $this->pushRequest();
 
-    $this->subscriber = new SearchFailureCacheSubscriber($time, $this->requestStack, $policy);
+    $this->killSwitch = new KillSwitch();
+    $this->subscriber = new SearchFailureCacheSubscriber($time, $this->requestStack, $policy, $this->killSwitch);
     $this->setSettings([]);
   }
 
@@ -193,8 +203,9 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
     $events = SearchFailureCacheSubscriber::getSubscribedEvents();
     $this->assertEquals('onQueryPreExecute', $events[SearchApiEvents::QUERY_PRE_EXECUTE]);
     $this->assertEquals(['onRequest', 1000], $events[KernelEvents::REQUEST]);
-    // Must run after placeholder rendering and FinishResponseSubscriber (0).
-    $this->assertEquals(['onResponse', -10], $events[KernelEvents::RESPONSE]);
+    // Before Dynamic Page Cache (7), and after placeholder rendering and
+    // FinishResponseSubscriber (0).
+    $this->assertEquals([['onResponseBeforeCache', 8], ['onResponse', -10]], $events[KernelEvents::RESPONSE]);
   }
 
   /**
@@ -214,7 +225,10 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
     $this->subscriber->applyFailureMaxAge();
 
     $this->assertSame($expectedMaxAge, $failed->getCacheMaxAge());
-    $this->assertSame([SearchFailureCacheSubscriber::FAILURE_TAG], $failed->getCacheTags());
+    $this->assertSame([
+      SearchFailureCacheSubscriber::FAILURE_TAG,
+      SearchFailureCacheSubscriber::DEADLINE_TAG_PREFIX . (self::REQUEST_TIME + $expectedMaxAge),
+    ], $failed->getCacheTags());
     // A query that did not fail is left alone.
     $this->assertSame(0, $succeeded->getCacheMaxAge());
     $this->assertSame([], $succeeded->getCacheTags());
@@ -314,6 +328,31 @@ class SearchFailureCacheSubscriberTest extends UnitTestCase {
     $this->assertSame(45, $response->getCacheableMetadata()->getCacheMaxAge());
     $this->assertSame(self::REQUEST_TIME + 45, $response->getExpires()->getTimestamp());
     $this->assertSame('1', $response->headers->get('X-Ecms-Search-Failed'));
+  }
+
+  /**
+   * Test that a failure reused from a cache keeps its original deadline.
+   */
+  public function testReusedFailureKeepsDeadline(): void {
+    // Built 59 seconds ago, so 1 second is left.
+    $response = $this->buildResponse();
+    $response->getCacheableMetadata()->addCacheTags([SearchFailureCacheSubscriber::DEADLINE_TAG_PREFIX . (self::REQUEST_TIME + 1)]);
+
+    $this->subscriber->onResponseBeforeCache($this->buildEvent($response));
+    $this->assertSame(1, $response->getCacheableMetadata()->getCacheMaxAge());
+
+    $this->subscriber->onResponse($this->buildEvent($response));
+    $this->assertSame(1, $response->getMaxAge());
+    $this->assertSame(self::REQUEST_TIME + 1, $response->getExpires()->getTimestamp());
+    $this->assertNull($this->killSwitch->check($response, new Request()));
+
+    // At the deadline, the page must not be cached at all.
+    $response = $this->buildResponse();
+    $response->getCacheableMetadata()->addCacheTags([SearchFailureCacheSubscriber::DEADLINE_TAG_PREFIX . self::REQUEST_TIME]);
+    $this->subscriber->onResponse($this->buildEvent($response));
+    $this->assertSame(0, $response->getCacheableMetadata()->getCacheMaxAge());
+    $this->assertSame('must-revalidate, no-cache, private', $response->headers->get('Cache-Control'));
+    $this->assertSame(ResponsePolicyInterface::DENY, $this->killSwitch->check($response, new Request()));
   }
 
   /**

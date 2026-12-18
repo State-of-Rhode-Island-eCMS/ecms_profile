@@ -179,26 +179,27 @@ class SearchFailureCacheTest extends KernelTestBase {
     $this->assertHeader('X-Ecms-Search-Failed', '1');
     $expires = $this->response->headers->get('Expires');
 
+    // A repeated request within the TTL is served from the page cache.
+    $this->setTime($this->now + $ttl - 2);
+    $this->get(self::PATH);
+    $this->assertHeader('X-Drupal-Cache', 'HIT');
+    $this->assertHeader('Cache-Control', "max-age=$ttl, public");
+
     // The page cache entry is evicted but the view's render cache entry is
-    // not. The search does not run again, and the page still expires.
+    // not. The search does not run again, and the page keeps its deadline.
     $this->container->get('cache.page')->deleteAll();
     $this->container->get('cache.dynamic_page_cache')->deleteAll();
     $searches = FailingBackend::$searches;
     $this->get(self::PATH);
     $this->assertSame($searches, FailingBackend::$searches);
     $this->assertHeader('X-Drupal-Cache', 'MISS');
+    $this->assertHeader('Cache-Control', 'max-age=2, public');
     $this->assertHeader('Expires', $expires);
-
-    // A repeated request within the TTL is served from the page cache.
-    $this->setTime($this->now + $ttl - 1);
-    $this->get(self::PATH);
-    $this->assertHeader('X-Drupal-Cache', 'HIT');
-    $this->assertHeader('Cache-Control', "max-age=$ttl, public");
 
     // Once the TTL has passed, the page is built again. Solr is back, so the
     // page is now cached normally.
     $this->container->get('state')->set('ecms_search_settings_test.fail', FALSE);
-    $this->setTime($this->now + 2);
+    $this->setTime($this->now + 3);
     $this->get(self::PATH);
     $this->assertHeader('X-Drupal-Cache', 'MISS');
     $this->assertHeader('X-Ecms-Search-Failed', NULL);

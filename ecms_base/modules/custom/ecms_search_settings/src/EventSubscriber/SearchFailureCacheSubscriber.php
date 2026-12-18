@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Drupal\ecms_search_settings\EventSubscriber;
 
 use Drupal\Component\Datetime\TimeInterface;
+use Drupal\Core\Cache\Cache;
 use Drupal\Core\Cache\CacheableResponseInterface;
+use Drupal\Core\PageCache\ResponsePolicy\KillSwitch;
 use Drupal\Core\PageCache\RequestPolicyInterface;
 use Drupal\Core\Site\Settings;
 use Drupal\search_api\Event\QueryPreExecuteEvent;
@@ -41,6 +43,14 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
   const FAILURE_TAG = 'ecms_search_settings:search_failed';
 
   /**
+   * Prefix of the cache tag that holds the failure's expiry timestamp.
+   *
+   * Max-age is relative, so a cached failure reused later would get a new
+   * full TTL. The tag keeps the original deadline.
+   */
+  const DEADLINE_TAG_PREFIX = self::FAILURE_TAG . ':';
+
+  /**
    * Search API queries executed during this request.
    *
    * @var \Drupal\search_api\Query\QueryInterface[]
@@ -59,6 +69,7 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
     protected TimeInterface $time,
     protected RequestStack $requestStack,
     protected RequestPolicyInterface $pageCacheRequestPolicy,
+    protected KillSwitch $pageCacheKillSwitch,
   ) {}
 
   /**
@@ -68,8 +79,12 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
     return [
       'search_api.query_pre_execute' => 'onQueryPreExecute',
       KernelEvents::REQUEST => ['onRequest', 1000],
-      // After placeholders are rendered and the final Cache-Control is set.
-      KernelEvents::RESPONSE => ['onResponse', -10],
+      KernelEvents::RESPONSE => [
+        // Before Dynamic Page Cache (7) stores the response.
+        ['onResponseBeforeCache', 8],
+        // After placeholders are rendered and the final Cache-Control is set.
+        ['onResponse', -10],
+      ],
     ];
   }
 
@@ -108,13 +123,27 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
       return;
     }
 
+    $deadline = $this->time->getRequestTime() + $max_age;
     foreach ($this->queries as $query) {
       if ($query instanceof Query
         && $query->wasAborted()
         && $query->getCacheMaxAge() === 0
         && $this->setQueryMaxAge($query, $max_age)) {
-        $query->addCacheTags([self::FAILURE_TAG]);
+        $query->addCacheTags([self::FAILURE_TAG, self::DEADLINE_TAG_PREFIX . $deadline]);
       }
+    }
+  }
+
+  /**
+   * Limits a failed-search page to its remaining lifetime before caching.
+   *
+   * @param \Symfony\Component\HttpKernel\Event\ResponseEvent $event
+   *   The response event.
+   */
+  public function onResponseBeforeCache(ResponseEvent $event): void {
+    $response = $event->getResponse();
+    if ($event->isMainRequest() && $response instanceof CacheableResponseInterface) {
+      $this->capMaxAge($response);
     }
   }
 
@@ -133,15 +162,54 @@ class SearchFailureCacheSubscriber implements EventSubscriberInterface {
       return;
     }
 
-    $metadata = $response->getCacheableMetadata();
-    $max_age = $metadata->getCacheMaxAge();
-    if ($max_age <= 0 || !in_array(self::FAILURE_TAG, $metadata->getCacheTags(), TRUE)) {
+    if (!in_array(self::FAILURE_TAG, $response->getCacheableMetadata()->getCacheTags(), TRUE)) {
       return;
     }
 
+    // Placeholders can add a failure with an earlier deadline.
+    $max_age = $this->capMaxAge($response);
+    if ($max_age === 0) {
+      $response->headers->set('Cache-Control', 'must-revalidate, no-cache, private');
+      return;
+    }
+    if ($max_age < 0) {
+      return;
+    }
+
+    $response->setMaxAge($max_age);
     // The internal page cache ignores max-age and reads Expires instead.
     $response->setExpires(new \DateTime('@' . ($this->time->getRequestTime() + $max_age)));
     $response->headers->set('X-Ecms-Search-Failed', '1');
+  }
+
+  /**
+   * Lowers the response max-age to the earliest failure deadline.
+   *
+   * @param \Drupal\Core\Cache\CacheableResponseInterface $response
+   *   The response.
+   *
+   * @return int
+   *   The resulting max-age.
+   */
+  protected function capMaxAge(CacheableResponseInterface $response): int {
+    $metadata = $response->getCacheableMetadata();
+    $deadlines = [];
+    foreach ($metadata->getCacheTags() as $tag) {
+      if (str_starts_with($tag, self::DEADLINE_TAG_PREFIX)) {
+        $deadlines[] = (int) substr($tag, strlen(self::DEADLINE_TAG_PREFIX));
+      }
+    }
+    if (!$deadlines) {
+      return $metadata->getCacheMaxAge();
+    }
+
+    $remaining = max(0, min($deadlines) - $this->time->getRequestTime());
+    $metadata->setCacheMaxAge(Cache::mergeMaxAges($metadata->getCacheMaxAge(), $remaining));
+    if ($remaining === 0) {
+      // An Expires date in the past makes the page cache keep the page forever.
+      $this->pageCacheKillSwitch->trigger();
+    }
+    return $metadata->getCacheMaxAge();
   }
 
   /**
