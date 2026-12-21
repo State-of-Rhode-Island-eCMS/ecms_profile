@@ -79,6 +79,13 @@
             "php-http/discovery": true,
             "phpstan/extension-installer": true,
             "tbachert/spi": true
+        },
+        "policy": {
+            "advisories": {
+                "ignore-id": {
+                    "PKSA-bwjr-ntkx-rszd": "libphonenumber findNumbers() is unused; address_phonenumber pins ^8.4."
+                }
+            }
         }
     },
     "scripts": {
